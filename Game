@@ -1,0 +1,866 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { GameState, Player, Enemy, Platform, Vector2D, PowerUp, Projectile, EnemyProjectile, CharacterType, SavedGameState, PowerUpType, Coin, Settings } from './types';
+import { LEVEL_DATA, BOSS_LEVEL } from './levels';
+import StartScreen from './components/StartScreen';
+import GameOverScreen from './components/GameOverScreen';
+import LevelTransitionScreen from './components/LevelTransitionScreen';
+import GameWinScreen from './components/GameWinScreen';
+import OnScreenControls from './components/OnScreenControls';
+import PlayerDiedScreen from './components/PlayerDiedScreen';
+import BossHPBar from './components/BossHPBar';
+import ParallaxBackground from './components/ParallaxBackground';
+import { useGameAudio } from './useGameAudio';
+import TutorialDisplay from './components/TutorialDisplay';
+
+// Game constants
+const GAME_WIDTH = 800;
+const GAME_HEIGHT = 600;
+const TILE_SIZE = 40;
+const GRAVITY = 1;
+const MAX_PLAYER_SPEED = 6;
+const PLAYER_ACCELERATION = 0.5;
+const FRICTION = 0.9;
+const JUMP_FORCE = -18;
+const LUIGI_JUMP_MODIFIER = 1.1;
+const LUIGI_GRAVITY_MODIFIER = 0.95;
+const ENEMY_SPEED = 1;
+const FIREBALL_SPEED = 8;
+const ENEMY_FIREBALL_SPEED = 4;
+const SUPER_PLAYER_HEIGHT = TILE_SIZE * 1.5;
+const INITIAL_LIVES = 3;
+const BOWSER_HP = 10;
+const SAVE_KEY = 'marioGameState';
+const SETTINGS_KEY = 'marioGameSettings';
+
+const tutorialMessages = [
+    "Use ← and → to move!",
+    "Great! Now press ↑ to jump.",
+    "Stomp on enemies to defeat them! (But not spiky ones!)",
+    "Collect power-ups for special abilities!",
+    "You got the Fire Flower! Press 'X' to shoot.",
+    "" // Final empty state
+];
+
+const App: React.FC = () => {
+    const [gameState, setGameState] = useState<GameState>(GameState.START_SCREEN);
+    const [currentLevelIndex, setCurrentLevelIndex] = useState(0);
+    const [lives, setLives] = useState(INITIAL_LIVES);
+    const [score, setScore] = useState(0);
+    const [player, setPlayer] = useState<Player>({ position: { x: 0, y: 0 }, size: { width: TILE_SIZE, height: TILE_SIZE }, velocity: { x: 0, y: 0 }, onGround: false, powerUpState: 'normal', character: 'mario' });
+    const [enemies, setEnemies] = useState<Enemy[]>([]);
+    const [platforms, setPlatforms] = useState<Platform[]>([]);
+    const [powerUps, setPowerUps] = useState<PowerUp[]>([]);
+    const [coins, setCoins] = useState<Coin[]>([]);
+    const [projectiles, setProjectiles] = useState<Projectile[]>([]);
+    const [enemyProjectiles, setEnemyProjectiles] = useState<EnemyProjectile[]>([]);
+    const [goal, setGoal] = useState<Vector2D | null>(null);
+    const [camera, setCamera] = useState<Vector2D>({ x: 0, y: 0 });
+    const [levelWidth, setLevelWidth] = useState(0);
+    const [isFading, setIsFading] = useState(false);
+    const [hasSaveData, setHasSaveData] = useState(false);
+    const [saveMessage, setSaveMessage] = useState('');
+    const [isTutorialActive, setIsTutorialActive] = useState(false);
+    const [tutorialStep, setTutorialStep] = useState(0);
+    const [settings, setSettings] = useState<Settings>({ volume: 0.5 });
+
+    const keysPressed = useRef<{ [key: string]: boolean }>({}).current;
+    const gameLoopRef = useRef<number>();
+    const lastFireballTime = useRef(0);
+    const initialPlayerXRef = useRef(0);
+    const playerStompedThisFrame = useRef(false);
+    const playerCollectedPowerUpThisFrame = useRef<PowerUpType | null>(null);
+    const playerFiredThisFrame = useRef(false);
+    const nextEnemyId = useRef(1000);
+
+    const { playAudio, stopAudio, playSoundEffect } = useGameAudio(settings.volume);
+
+    useEffect(() => {
+        const savedData = localStorage.getItem(SAVE_KEY);
+        if (savedData) {
+            setHasSaveData(true);
+        }
+        const savedSettings = localStorage.getItem(SETTINGS_KEY);
+        if (savedSettings) {
+            setSettings(JSON.parse(savedSettings));
+        }
+    }, []);
+
+    useEffect(() => {
+        switch (gameState) {
+            case GameState.PLAYING:
+                playAudio('main');
+                break;
+            case GameState.BOSS_BATTLE:
+                playAudio('boss');
+                break;
+            case GameState.WIN:
+                stopAudio();
+                playAudio('win', false);
+                break;
+            case GameState.GAME_OVER:
+                stopAudio();
+                playAudio('gameOver', false);
+                break;
+            case GameState.START_SCREEN:
+            case GameState.LEVEL_TRANSITION:
+            case GameState.PLAYER_DIED:
+                stopAudio();
+                break;
+            default:
+                stopAudio();
+                break;
+        }
+    }, [gameState, playAudio, stopAudio]);
+
+    const handleSettingsChange = (newSettings: Settings) => {
+        setSettings(newSettings);
+        localStorage.setItem(SETTINGS_KEY, JSON.stringify(newSettings));
+    };
+
+    const saveGame = () => {
+        if (gameState !== GameState.PLAYING && gameState !== GameState.BOSS_BATTLE) return;
+
+        const dataToSave: SavedGameState = {
+            currentLevelIndex,
+            lives,
+            powerUpState: player.powerUpState,
+            character: player.character,
+            score,
+        };
+        localStorage.setItem(SAVE_KEY, JSON.stringify(dataToSave));
+        setHasSaveData(true);
+        setSaveMessage('Game Saved!');
+        setTimeout(() => setSaveMessage(''), 2000);
+    };
+
+    const deleteSave = () => {
+        localStorage.removeItem(SAVE_KEY);
+        setHasSaveData(false);
+    };
+
+    const continueGame = () => {
+        const savedDataString = localStorage.getItem(SAVE_KEY);
+        if (!savedDataString) return;
+        
+        setIsTutorialActive(false);
+        const savedData: SavedGameState = JSON.parse(savedDataString);
+        
+        setCurrentLevelIndex(savedData.currentLevelIndex);
+        setLives(savedData.lives);
+        setScore(savedData.score || 0);
+        
+        loadLevel(savedData.currentLevelIndex, savedData.character, () => {
+             setPlayer(p => {
+                const newSize = savedData.powerUpState === 'super' || savedData.powerUpState === 'fire' 
+                    ? { width: TILE_SIZE, height: SUPER_PLAYER_HEIGHT }
+                    : { width: TILE_SIZE, height: TILE_SIZE };
+                
+                return {
+                    ...p,
+                    character: savedData.character,
+                    powerUpState: savedData.powerUpState,
+                    size: newSize,
+                };
+            });
+        });
+
+        if (savedData.currentLevelIndex === -1) {
+            setGameState(GameState.BOSS_BATTLE);
+        } else {
+            setGameState(GameState.PLAYING);
+        }
+    };
+
+
+    const loadLevel = useCallback((levelIndex: number, character: CharacterType, onLoaded?: () => void) => {
+        const isBossLevel = levelIndex === -1;
+        const level = isBossLevel ? BOSS_LEVEL : LEVEL_DATA[levelIndex];
+
+        if (!level) {
+            setGameState(GameState.WIN);
+            return;
+        }
+
+        const newPlatforms: Platform[] = [];
+        const newEnemies: Enemy[] = [];
+        const newPowerUps: PowerUp[] = [];
+        const newCoins: Coin[] = [];
+        let platformIdCounter = 0;
+        let enemyIdCounter = 0;
+        let powerUpIdCounter = 0;
+        let coinIdCounter = 0;
+        let newPlayerPos: Vector2D = { x: 100, y: 300 };
+        let newGoal: Vector2D | null = null;
+        
+        const newLevelWidth = level.layout[0].length * TILE_SIZE;
+        setLevelWidth(newLevelWidth);
+        nextEnemyId.current = level.layout.length * level.layout[0].length;
+
+        level.layout.forEach((row, y) => {
+            row.split('').forEach((char, x) => {
+                const platformPos = { x: x * TILE_SIZE, y: y * TILE_SIZE };
+                const centeredPos = { x: x * TILE_SIZE + TILE_SIZE * 0.2, y: y * TILE_SIZE + TILE_SIZE * 0.2 };
+                if (char === '1' || char === '2') {
+                    newPlatforms.push({ id: platformIdCounter++, position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE }, type: char as '1' | '2' });
+                } else if (char === 'P') {
+                    newPlayerPos = platformPos;
+                    initialPlayerXRef.current = platformPos.x;
+                } else if (char === 'G') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'goomba', position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE }, velocity: { x: ENEMY_SPEED, y: 0 }, direction: 1, animationFrame: 0, lastAnimationTime: Date.now() });
+                } else if (char === 'K') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'para_goomba', position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE }, velocity: { x: 0, y: 1 }, direction: 1, initialY: platformPos.y, animationFrame: 0, lastAnimationTime: Date.now() });
+                } else if (char === 'O') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'koopa_troopa', position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE * 1.2 }, velocity: { x: ENEMY_SPEED, y: 0 }, direction: 1, shellState: 'walking', animationFrame: 0, lastAnimationTime: Date.now() });
+                } else if (char === 'T') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'piranha_plant', position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE }, velocity: { x: 0, y: 0 }, direction: 1, lastShotTime: Date.now(), isPopped: false, lastPopTime: Date.now() });
+                } else if (char === 'F') {
+                    newGoal = platformPos;
+                } else if (char === 'M') {
+                    newPowerUps.push({ id: powerUpIdCounter++, position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE }, type: 'mushroom' });
+                } else if (char === 'B') {
+                    newPowerUps.push({ id: powerUpIdCounter++, position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE }, type: 'fire_flower' });
+                } else if (char === 'W') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'bowser', position: platformPos, size: { width: TILE_SIZE * 2, height: TILE_SIZE * 2 }, velocity: { x: 0, y: 0 }, direction: -1, hp: BOWSER_HP, maxHp: BOWSER_HP, lastActionTime: Date.now(), action: 'walk' });
+                } else if (char === 'C') {
+                    newCoins.push({ id: coinIdCounter++, position: centeredPos, size: { width: TILE_SIZE * 0.6, height: TILE_SIZE * 0.6 } });
+                } else if (char === 'L') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'lakitu', position: { x: platformPos.x, y: platformPos.y + TILE_SIZE * 2 }, size: { width: TILE_SIZE * 1.2, height: TILE_SIZE }, velocity: { x: 0, y: 0 }, direction: 1, lastSpinyDropTime: Date.now() });
+                } else if (char === 'H') {
+                    newEnemies.push({ id: enemyIdCounter++, type: 'hammer_bro', position: platformPos, size: { width: TILE_SIZE, height: TILE_SIZE * 1.5 }, velocity: { x: 0, y: 0 }, direction: 1, lastHammerThrowTime: Date.now(), lastJumpTime: Date.now() });
+                }
+            });
+        });
+
+        setPlatforms(newPlatforms);
+        setEnemies(newEnemies);
+        setPowerUps(newPowerUps);
+        setCoins(newCoins);
+        setProjectiles([]);
+        setEnemyProjectiles([]);
+        setPlayer({ position: newPlayerPos, size: { width: TILE_SIZE, height: TILE_SIZE }, velocity: { x: 0, y: 0 }, onGround: false, powerUpState: 'normal', character: character });
+        setGoal(newGoal);
+        setCamera({ x: 0, y: 0 });
+        if (onLoaded) onLoaded();
+    }, []);
+
+    const startGameAtLevel = useCallback((levelIndex: number, character: CharacterType) => {
+        if (levelIndex < 0 || levelIndex >= LEVEL_DATA.length) {
+            console.error("Invalid level index:", levelIndex);
+            return;
+        }
+        setCurrentLevelIndex(levelIndex);
+        setLives(INITIAL_LIVES);
+        setScore(0);
+        loadLevel(levelIndex, character);
+        setGameState(GameState.PLAYING);
+
+        if (levelIndex === 0) {
+            setIsTutorialActive(true);
+            setTutorialStep(0);
+        } else {
+            setIsTutorialActive(false);
+        }
+    }, [loadLevel]);
+
+    const startBossBattle = useCallback((character: CharacterType) => {
+        setIsTutorialActive(false);
+        setCurrentLevelIndex(-1); // Special index for boss level
+        setLives(INITIAL_LIVES);
+        setScore(0);
+        loadLevel(-1, character);
+        setGameState(GameState.BOSS_BATTLE);
+    }, [loadLevel]);
+
+    const restartLevel = useCallback(() => {
+        setIsFading(true);
+        setTimeout(() => {
+            const currentCharacter = player.character;
+            if (currentLevelIndex === -1) { // Boss battle
+                 setIsTutorialActive(false);
+                loadLevel(-1, currentCharacter);
+                setGameState(GameState.BOSS_BATTLE);
+            } else {
+                if (currentLevelIndex === 0) {
+                    setIsTutorialActive(true);
+                    setTutorialStep(0);
+                } else {
+                    setIsTutorialActive(false);
+                }
+                loadLevel(currentLevelIndex, currentCharacter);
+                setGameState(GameState.PLAYING);
+            }
+        }, 500);
+    }, [currentLevelIndex, loadLevel, player.character]);
+
+    const goToNextLevel = useCallback(() => {
+        setIsTutorialActive(false);
+        const nextLevelIndex = currentLevelIndex + 1;
+        if (nextLevelIndex >= LEVEL_DATA.length) {
+            setGameState(GameState.WIN);
+        } else {
+            setCurrentLevelIndex(nextLevelIndex);
+            loadLevel(nextLevelIndex, player.character);
+            setGameState(GameState.PLAYING);
+        }
+    }, [currentLevelIndex, loadLevel, player.character]);
+
+    const handleKeyDown = useCallback((e: KeyboardEvent) => { keysPressed[e.code] = true; }, [keysPressed]);
+    const handleKeyUp = useCallback((e: KeyboardEvent) => { keysPressed[e.code] = false; }, [keysPressed]);
+    const handleOnScreenControl = useCallback((key: string, isPressed: boolean) => { keysPressed[key] = isPressed; }, [keysPressed]);
+
+    useEffect(() => {
+        window.addEventListener('keydown', handleKeyDown);
+        window.addEventListener('keyup', handleKeyUp);
+        return () => {
+            window.removeEventListener('keydown', handleKeyDown);
+            window.removeEventListener('keyup', handleKeyUp);
+        };
+    }, [handleKeyDown, handleKeyUp]);
+
+    const update = useCallback(() => {
+        if (gameState !== GameState.PLAYING && gameState !== GameState.BOSS_BATTLE) return;
+
+        playerStompedThisFrame.current = false;
+        playerCollectedPowerUpThisFrame.current = null;
+        playerFiredThisFrame.current = false;
+        
+        // Player movement
+        setPlayer(p => {
+            let newVel = { ...p.velocity }; let newPos = { ...p.position }; let newOnGround = false;
+            
+            // Horizontal Movement with Acceleration & Friction
+            if (keysPressed['ArrowRight']) {
+                newVel.x += PLAYER_ACCELERATION;
+                if (newVel.x > MAX_PLAYER_SPEED) newVel.x = MAX_PLAYER_SPEED;
+            } else if (keysPressed['ArrowLeft']) {
+                newVel.x -= PLAYER_ACCELERATION;
+                if (newVel.x < -MAX_PLAYER_SPEED) newVel.x = -MAX_PLAYER_SPEED;
+            } else {
+                newVel.x *= FRICTION;
+                if (Math.abs(newVel.x) < 0.1) newVel.x = 0;
+            }
+            
+            // Vertical Movement (Gravity & Jump)
+            const effectiveGravity = p.character === 'luigi' ? GRAVITY * LUIGI_GRAVITY_MODIFIER : GRAVITY;
+            newVel.y += effectiveGravity;
+            
+            const jumpForce = p.character === 'luigi' ? JUMP_FORCE * LUIGI_JUMP_MODIFIER : JUMP_FORCE;
+            if (keysPressed['ArrowUp'] && p.onGround) {
+                newVel.y = jumpForce;
+            }
+
+            // Collision detection
+            newPos.x += newVel.x;
+            for (const pf of platforms) { if (newPos.x < pf.position.x + pf.size.width && newPos.x + p.size.width > pf.position.x && p.position.y < pf.position.y + pf.size.height && p.position.y + p.size.height > pf.position.y) { if (newVel.x > 0) newPos.x = pf.position.x - p.size.width; else if (newVel.x < 0) newPos.x = pf.position.x + pf.size.width; newVel.x = 0; break; } }
+            
+            newPos.y += newVel.y;
+            for (const pf of platforms) {
+                if (newPos.x < pf.position.x + pf.size.width && newPos.x + p.size.width > pf.position.x && newPos.y < pf.position.y + pf.size.height && p.size.height + newPos.y > pf.position.y) {
+                    if (newVel.y > 0) { // Landing on top
+                        newPos.y = pf.position.y - p.size.height;
+                        newOnGround = true;
+                        if (pf.type === '2') {
+                            setPlatforms(prev => prev.map(plf => plf.id === pf.id ? { ...plf, wobbleStartTime: Date.now() } : plf));
+                        }
+                    } else if (newVel.y < 0) { // Hitting from below
+                        newPos.y = pf.position.y + pf.size.height;
+                         if (pf.type === '2') {
+                            setPlatforms(prev => prev.map(plf => plf.id === pf.id ? { ...plf, wobbleStartTime: Date.now() } : plf));
+                        }
+                    }
+                    newVel.y = 0;
+                    break;
+                }
+            }
+
+            if (newPos.x < 0) newPos.x = 0; if (newPos.x + p.size.width > levelWidth) newPos.x = levelWidth - p.size.width;
+            
+            if (newPos.y > GAME_HEIGHT) {
+                setLives(prevLives => { const newLives = prevLives - 1; if (newLives > 0) { setGameState(GameState.PLAYER_DIED); } else { setGameState(GameState.GAME_OVER); } return newLives; });
+            }
+            return { ...p, position: newPos, velocity: newVel, onGround: newOnGround };
+        });
+
+        // Camera follow logic
+        setCamera(c => {
+            const deadZone = GAME_WIDTH / 3;
+            let newCameraX = c.x;
+
+            if (player.position.x < c.x + deadZone) { newCameraX = player.position.x - deadZone; } else if (player.position.x + player.size.width > c.x + GAME_WIDTH - deadZone) { newCameraX = player.position.x + player.size.width - (GAME_WIDTH - deadZone); }
+            const maxCameraX = levelWidth - GAME_WIDTH;
+            newCameraX = Math.max(0, Math.min(newCameraX, maxCameraX > 0 ? maxCameraX : 0));
+            return { x: newCameraX, y: 0 };
+        });
+
+        // Fireball shooting
+        if (keysPressed['KeyX'] && player.powerUpState === 'fire') { const now = Date.now(); if (now - lastFireballTime.current > 300) { lastFireballTime.current = now; playerFiredThisFrame.current = true; const dir = (keysPressed['ArrowRight'] ? 1 : (keysPressed['ArrowLeft'] ? -1 : 1)); setProjectiles(prev => [...prev, { id: now, position: { x: player.position.x + player.size.width / 2, y: player.position.y + player.size.height / 2 }, size: { width: 15, height: 15 }, velocity: { x: FIREBALL_SPEED * dir, y: 0 } }]); } }
+
+        // Update enemies
+        setEnemies(prevEnemies => {
+            const now = Date.now();
+            let newEnemiesToSpawn: Enemy[] = [];
+            let newProjectilesToSpawn: EnemyProjectile[] = [];
+            
+            // 1. Update enemy positions and states
+            let enemiesWithNewPositions = prevEnemies.map(enemy => {
+                if (enemy.stompedTime) return enemy;
+                let newEnemyPos = { ...enemy.position }; let newEnemyVel = { ...enemy.velocity }; let newDirection = enemy.direction; let onGround = false;
+                switch (enemy.type) {
+                    case 'goomba': case 'spiny':
+                        if (now - (enemy.lastAnimationTime || 0) > 300) { enemy.animationFrame = enemy.animationFrame === 0 ? 1 : 0; enemy.lastAnimationTime = now; }
+                        newEnemyVel.y += GRAVITY; newEnemyPos.x += newEnemyVel.x; newEnemyPos.y += newEnemyVel.y;
+                        for (const pf of platforms) { if (newEnemyPos.x < pf.position.x + pf.size.width && newEnemyPos.x + enemy.size.width > pf.position.x && newEnemyPos.y < pf.position.y + pf.size.height && enemy.size.height + newEnemyPos.y > pf.position.y) { if (enemy.position.y + enemy.size.height > pf.position.y && enemy.position.y < pf.position.y + pf.size.height) { if (newEnemyVel.x > 0) newEnemyPos.x = pf.position.x - enemy.size.width; else if (newEnemyVel.x < 0) newEnemyPos.x = pf.position.x + pf.size.width; newDirection *= -1; newEnemyVel.x *= -1; } else if (newEnemyVel.y > 0) { newEnemyPos.y = pf.position.y - enemy.size.height; newEnemyVel.y = 0; onGround = true; } } }
+                        if (onGround) { const edgeX = newDirection === 1 ? newEnemyPos.x + enemy.size.width + 1 : newEnemyPos.x - 1; if (!platforms.some(p => edgeX >= p.position.x && edgeX <= p.position.x + p.size.width && newEnemyPos.y + enemy.size.height + 1 >= p.position.y && newEnemyPos.y + enemy.size.height + 1 <= p.position.y + p.size.height)) { newDirection *= -1; newEnemyVel.x *= -1; } }
+                        break;
+                    case 'para_goomba':
+                        if (now - (enemy.lastAnimationTime || 0) > 300) { enemy.animationFrame = enemy.animationFrame === 0 ? 1 : 0; enemy.lastAnimationTime = now; }
+                        newEnemyPos.y += newEnemyVel.y; if (enemy.initialY && (newEnemyPos.y < enemy.initialY - TILE_SIZE * 2 || newEnemyPos.y > enemy.initialY)) { newEnemyVel.y *= -1; }
+                        break;
+                    case 'koopa_troopa':
+                        if (enemy.shellState === 'walking') {
+                            if (now - (enemy.lastAnimationTime || 0) > 300) { enemy.animationFrame = enemy.animationFrame === 0 ? 1 : 0; enemy.lastAnimationTime = now; }
+                            newEnemyVel.y += GRAVITY; newEnemyPos.x += newEnemyVel.x; newEnemyPos.y += newEnemyVel.y;
+                            for (const pf of platforms) { if (newEnemyPos.x < pf.position.x + pf.size.width && newEnemyPos.x + enemy.size.width > pf.position.x && newEnemyPos.y < pf.position.y + pf.size.height && enemy.size.height + newEnemyPos.y > pf.position.y) { if (enemy.position.y + enemy.size.height > pf.position.y && enemy.position.y < pf.position.y + pf.size.height) { if (newEnemyVel.x > 0) { newEnemyPos.x = pf.position.x - enemy.size.width; newDirection = -1; newEnemyVel.x *= -1; } else if (newEnemyVel.x < 0) { newEnemyPos.x = pf.position.x + pf.size.width; newDirection = 1; newEnemyVel.x *= -1; } } else if (newEnemyVel.y > 0) { newEnemyPos.y = pf.position.y - enemy.size.height; newEnemyVel.y = 0; onGround = true; } } }
+                            if (onGround) { const edgeX = newDirection === 1 ? newEnemyPos.x + enemy.size.width + 1 : newEnemyPos.x - 1; if (!platforms.some(p => edgeX >= p.position.x && edgeX <= p.position.x + p.size.width && newEnemyPos.y + enemy.size.height + 1 >= p.position.y && newEnemyPos.y + enemy.size.height + 1 <= p.position.y + p.size.height)) { newDirection *= -1; newEnemyVel.x *= -1; } }
+                        } else if (enemy.shellState === 'spinning') {
+                            newEnemyVel.y += GRAVITY; newEnemyPos.x += newEnemyVel.x; newEnemyPos.y += newEnemyVel.y;
+                            for (const pf of platforms) { if (newEnemyPos.x < pf.position.x + pf.size.width && newEnemyPos.x + enemy.size.width > pf.position.x && newEnemyPos.y < pf.position.y + pf.size.height && enemy.size.height + newEnemyPos.y > pf.position.y) { if (enemy.position.y + enemy.size.height > pf.position.y && enemy.position.y < pf.position.y + pf.size.height) { if (newEnemyVel.x > 0) { newEnemyPos.x = pf.position.x - enemy.size.width; } else if (newEnemyVel.x < 0) { newEnemyPos.x = pf.position.x + pf.size.width; } newEnemyVel.x *= -1; } else if (newEnemyVel.y > 0) { newEnemyPos.y = pf.position.y - enemy.size.height; newEnemyVel.y = 0; } } }
+                        } else { // in_shell
+                            newEnemyVel.x = 0; newEnemyVel.y += GRAVITY; newEnemyPos.y += newEnemyVel.y;
+                            for (const pf of platforms) { if (newEnemyPos.x < pf.position.x + pf.size.width && newEnemyPos.x + enemy.size.width > pf.position.x && newEnemyPos.y < pf.position.y + pf.size.height && enemy.size.height + newEnemyPos.y > pf.position.y) { if (newEnemyVel.y > 0) { newEnemyPos.y = pf.position.y - enemy.size.height; newEnemyVel.y = 0; } } }
+                        }
+                        break;
+                    case 'piranha_plant':
+                        const popCycle = 4000;
+                        const timeInCycle = (now - (enemy.lastPopTime || 0)) % popCycle;
+                        enemy.isPopped = timeInCycle < popCycle / 2;
+                        if (enemy.isPopped && enemy.lastShotTime && now - enemy.lastShotTime > 2500) { enemy.lastShotTime = now; const dx = player.position.x - enemy.position.x; const dy = player.position.y - enemy.position.y; const dist = Math.sqrt(dx * dx + dy * dy); newProjectilesToSpawn.push({ id: now, position: { ...enemy.position }, size: { width: 12, height: 12 }, velocity: { x: (dx / dist) * ENEMY_FIREBALL_SPEED, y: (dy / dist) * ENEMY_FIREBALL_SPEED }, projectileType: 'fireball' }); }
+                        break;
+                    case 'lakitu':
+                        const targetX = player.position.x - TILE_SIZE / 2;
+                        if (Math.abs(enemy.position.x - targetX) > 10) { newEnemyVel.x = (targetX - enemy.position.x) * 0.02; } else { newEnemyVel.x *= 0.9; }
+                        newEnemyPos.x += newEnemyVel.x;
+                        if (now - (enemy.lastSpinyDropTime || 0) > 3000) { enemy.lastSpinyDropTime = now; newEnemiesToSpawn.push({ id: nextEnemyId.current++, type: 'spiny', position: { ...enemy.position }, size: { width: TILE_SIZE, height: TILE_SIZE }, velocity: { x: ENEMY_SPEED, y: 0 }, direction: 1 }); }
+                        break;
+                    case 'hammer_bro':
+                        newEnemyVel.y += GRAVITY; newEnemyPos.y += newEnemyVel.y;
+                        for (const pf of platforms) { if (newEnemyPos.x < pf.position.x + pf.size.width && newEnemyPos.x + enemy.size.width > pf.position.x && newEnemyPos.y < pf.position.y + pf.size.height && enemy.size.height + newEnemyPos.y > pf.position.y) { if (newEnemyVel.y > 0) { newEnemyPos.y = pf.position.y - enemy.size.height; newEnemyVel.y = 0; onGround = true; } } }
+                        if (onGround) {
+                            if (now - (enemy.lastJumpTime || 0) > 2000 + Math.random() * 2000) { newEnemyVel.y = JUMP_FORCE / 1.5; enemy.lastJumpTime = now; }
+                            if (now - (enemy.lastHammerThrowTime || 0) > 1000 + Math.random() * 2000) {
+                                enemy.lastHammerThrowTime = now;
+                                const HAMMER_HORIZONTAL_SPEED = 6;
+                                const MAX_PREDICTION_TIME = 1.5;
+
+                                const dxInitial = player.position.x - enemy.position.x;
+                                const dy = player.position.y - enemy.position.y;
+                                
+                                let timeToTarget = Math.abs(dxInitial) / HAMMER_HORIZONTAL_SPEED;
+                                timeToTarget = Math.min(timeToTarget, MAX_PREDICTION_TIME);
+
+                                const predictedPlayerX = player.position.x + player.velocity.x * timeToTarget;
+                                const dxPredicted = predictedPlayerX - enemy.position.x;
+                                const finalTimeToTarget = Math.abs(dxPredicted) / HAMMER_HORIZONTAL_SPEED;
+
+                                let vy = (dy - 0.5 * GRAVITY * finalTimeToTarget * finalTimeToTarget) / finalTimeToTarget;
+                                vy = Math.max(JUMP_FORCE * 1.5, Math.min(-1, vy));
+
+                                const hammerVelX = Math.sign(dxPredicted || 1) * HAMMER_HORIZONTAL_SPEED;
+                                
+                                newProjectilesToSpawn.push({ id: now, position: { ...enemy.position }, size: { width: 20, height: 20 }, velocity: { x: hammerVelX, y: vy }, projectileType: 'hammer' });
+                                playSoundEffect('throw');
+                            }
+                            newDirection = player.position.x < enemy.position.x ? -1 : 1;
+                        }
+                        break;
+                    case 'bowser':
+                        const timeSinceLastAction = now - (enemy.lastActionTime || 0);
+                        let isOnGround = false;
+                        newEnemyVel.y += GRAVITY;
+                        newEnemyPos.y += newEnemyVel.y;
+                        for (const pf of platforms) { if (newEnemyPos.x < pf.position.x + pf.size.width && newEnemyPos.x + enemy.size.width > pf.position.x && newEnemyPos.y < pf.position.y + pf.size.height && enemy.size.height + newEnemyPos.y > pf.position.y) { if (newEnemyVel.y > 0) { newEnemyPos.y = pf.position.y - enemy.size.height; isOnGround = true; newEnemyVel.y = 0; } } }
+
+                        // STATE TRANSITIONS
+                        if (enemy.action === 'ground_pound' && isOnGround) {
+                            newProjectilesToSpawn.push({ id: now, position: { x: enemy.position.x + enemy.size.width, y: enemy.position.y + enemy.size.height - 20 }, size: { width: 25, height: 15 }, velocity: { x: FIREBALL_SPEED * 0.75, y: 0 }, projectileType: 'fireball' }, { id: now + 1, position: { x: enemy.position.x - 25, y: enemy.position.y + enemy.size.height - 20 }, size: { width: 25, height: 15 }, velocity: { x: -FIREBALL_SPEED * 0.75, y: 0 }, projectileType: 'fireball' });
+                            enemy.action = 'tired';
+                            enemy.vulnerableUntil = now + 2000;
+                            enemy.lastActionTime = now;
+                        } else if (enemy.action === 'charge' && timeSinceLastAction > 1500) {
+                            enemy.action = 'tired';
+                            enemy.vulnerableUntil = now + 1500;
+                            enemy.lastActionTime = now;
+                        } else if (enemy.action === 'tired' && now > (enemy.vulnerableUntil || 0)) {
+                             enemy.action = 'recovery';
+                             enemy.lastActionTime = now;
+                        } else if (enemy.action === 'recovery' && timeSinceLastAction > 1500) {
+                            enemy.action = 'walk';
+                            enemy.lastActionTime = now;
+                        }
+
+                        // ACTION SELECTION
+                        if (timeSinceLastAction > 3000 && isOnGround && enemy.action !== 'tired' && enemy.action !== 'recovery') {
+                            const randomAction = Math.random();
+                            if (randomAction < 0.3) { enemy.action = 'breathe_fire'; } else if (randomAction < 0.5) { enemy.action = 'ground_pound'; } else if (randomAction < 0.75) { enemy.action = 'charge'; } else { enemy.action = 'jump'; }
+                            enemy.lastActionTime = now;
+                            enemy.direction = player.position.x < enemy.position.x ? -1 : 1;
+                        }
+
+                        // ACTION EXECUTION
+                        if (isOnGround) {
+                            switch (enemy.action) {
+                                case 'charge': newEnemyVel.x = ENEMY_SPEED * 4 * enemy.direction; break;
+                                case 'walk': newEnemyVel.x = ENEMY_SPEED * 1.5 * enemy.direction; break;
+                                case 'jump': if (timeSinceLastAction < 100) { newEnemyVel.y = JUMP_FORCE * 1.8; } break;
+                                case 'ground_pound': if (timeSinceLastAction < 100) { newEnemyVel.y = JUMP_FORCE * 2.2; } break;
+                                case 'breathe_fire': if (timeSinceLastAction > 500 && timeSinceLastAction < 2500 && now - (enemy.lastShotTime || 0) > 600) { enemy.lastShotTime = now; const fireBallY = enemy.position.y + TILE_SIZE; const fireBallX = enemy.direction > 0 ? enemy.position.x + enemy.size.width : enemy.position.x; newProjectilesToSpawn.push({ id: now, position: { x: fireBallX, y: fireBallY }, size: { width: 20, height: 20 }, velocity: { x: FIREBALL_SPEED * enemy.direction, y: 0 }, projectileType: 'fireball' }); } break;
+                                case 'tired': newEnemyVel.x = 0; break;
+                                case 'recovery': {
+                                    const retreatDirection = player.position.x < enemy.position.x ? 1 : -1;
+                                    newEnemyVel.x = ENEMY_SPEED * 2.5 * retreatDirection;
+                                    break;
+                                }
+                                default: newEnemyVel.x = 0; break;
+                            }
+                        } else { newEnemyVel.x = 0; }
+                        
+                        newEnemyPos.x += newEnemyVel.x;
+                        break;
+                }
+                return { ...enemy, position: newEnemyPos, velocity: newEnemyVel, direction: newDirection };
+            });
+            if (newProjectilesToSpawn.length > 0) { setEnemyProjectiles(prev => [...prev, ...newProjectilesToSpawn]); }
+
+            // 2. Handle Player-Enemy collisions
+            const newlyStompedIds = new Set<number>();
+            const newlyStompedKoopas = new Map<number, 'in_shell' | 'spinning'>();
+            let playerIsHit = false;
+            let playerStompedSomething = false;
+
+            for (const enemy of enemiesWithNewPositions) {
+                if (enemy.stompedTime) continue;
+                if (player.position.x < enemy.position.x + enemy.size.width && player.position.x + player.size.width > enemy.position.x && player.position.y < enemy.position.y + enemy.size.height && player.size.height + player.position.y > enemy.position.y) {
+                    if (enemy.type === 'koopa_troopa') {
+                        if (enemy.shellState === 'spinning') { playerIsHit = true; } 
+                        else if (enemy.shellState === 'walking' && player.velocity.y > 0 && (player.position.y + player.size.height) < (enemy.position.y + enemy.size.height / 2)) {
+                            newlyStompedKoopas.set(enemy.id, 'in_shell'); playerStompedSomething = true;
+                        } else if (enemy.shellState === 'in_shell') {
+                            newlyStompedKoopas.set(enemy.id, 'spinning'); playerStompedSomething = true;
+                        } else { playerIsHit = true; }
+                    } else if (player.velocity.y > 0 && (player.position.y + player.size.height) < (enemy.position.y + enemy.size.height / 2) && enemy.type !== 'spiny' ) {
+                        newlyStompedIds.add(enemy.id); playerStompedSomething = true;
+                    } else { playerIsHit = true; }
+                }
+            }
+            if (playerStompedSomething) { playerStompedThisFrame.current = true; playSoundEffect('stomp'); setPlayer(p => ({ ...p, velocity: { ...p.velocity, y: JUMP_FORCE / 2 }, onGround: false })); }
+            if (playerIsHit) setPlayer(p => { if (p.powerUpState === 'normal') { setLives(prevLives => { const newLives = prevLives - 1; if (newLives > 0) { setGameState(GameState.PLAYER_DIED); } else { setGameState(GameState.GAME_OVER); } return newLives; }); return p; } return { ...p, powerUpState: 'normal', size: { width: TILE_SIZE, height: TILE_SIZE } }; });
+            
+            let postPlayerCollisionEnemies = enemiesWithNewPositions.map(enemy => {
+                if (newlyStompedIds.has(enemy.id)) return { ...enemy, stompedTime: now, velocity: { x: 0, y: 0 } };
+                if (newlyStompedKoopas.has(enemy.id)) {
+                    const newState = newlyStompedKoopas.get(enemy.id);
+                    if (newState === 'in_shell') return { ...enemy, shellState: 'in_shell', velocity: { x: 0, y: enemy.velocity.y } };
+                    if (newState === 'spinning') {
+                        const kickDirection = player.position.x + player.size.width / 2 < enemy.position.x + enemy.size.width / 2 ? 1 : -1;
+                        return { ...enemy, shellState: 'spinning', velocity: { x: FIREBALL_SPEED * 1.5 * kickDirection, y: -2 } };
+                    }
+                }
+                return enemy;
+            });
+            
+            // 3. Handle spinning shell collisions with other enemies
+            const spinningShells = postPlayerCollisionEnemies.filter(e => e.type === 'koopa_troopa' && e.shellState === 'spinning');
+            const defeatedByShellIds = new Set<number>();
+            if (spinningShells.length > 0) {
+                const otherEnemies = postPlayerCollisionEnemies.filter(e => !(e.type === 'koopa_troopa' && e.shellState === 'spinning'));
+                for (const shell of spinningShells) {
+                    for (const other of otherEnemies) {
+                        if (shell.id === other.id || other.stompedTime || defeatedByShellIds.has(other.id)) continue;
+                        if (shell.position.x < other.position.x + other.size.width && shell.position.x + shell.size.width > other.position.x && shell.position.y < other.position.y + other.size.height && shell.position.y + shell.size.height > other.position.y) {
+                            defeatedByShellIds.add(other.id); playSoundEffect('stomp');
+                        }
+                    }
+                }
+            }
+
+            // 4. Final enemy array update
+            const finalEnemies = postPlayerCollisionEnemies
+                .map(enemy => defeatedByShellIds.has(enemy.id) ? { ...enemy, stompedTime: now, velocity: { x: 0, y: 0 } } : enemy)
+                .filter(enemy => !enemy.stompedTime || (now - enemy.stompedTime < 500));
+                
+            return [...finalEnemies, ...newEnemiesToSpawn];
+        });
+
+        // Player-PowerUp Collision
+        setPowerUps(prev => { const collected = new Set<number>(); for (const p of prev) { if (player.position.x < p.position.x + p.size.width && player.position.x + player.size.width > p.position.x && player.position.y < p.position.y + p.size.height && player.size.height + player.position.y > p.position.y) { collected.add(p.id); playerCollectedPowerUpThisFrame.current = p.type; playSoundEffect('powerup'); setPlayer(pl => { if (p.type === 'mushroom' && pl.powerUpState === 'normal') return { ...pl, powerUpState: 'super', size: { width: TILE_SIZE, height: SUPER_PLAYER_HEIGHT } }; if (p.type === 'fire_flower') return { ...pl, powerUpState: 'fire', size: { width: TILE_SIZE, height: SUPER_PLAYER_HEIGHT } }; return pl; }); } } return prev.filter(p => !collected.has(p.id)); });
+
+        // Player-Coin Collision
+        setCoins(prev => {
+            const collected = new Set<number>();
+            for (const c of prev) {
+                if (player.position.x < c.position.x + c.size.width &&
+                    player.position.x + player.size.width > c.position.x &&
+                    player.position.y < c.position.y + c.size.height &&
+                    player.size.height + player.position.y > c.position.y) {
+                    collected.add(c.id);
+                }
+            }
+            if (collected.size > 0) {
+                setScore(s => s + collected.size);
+                playSoundEffect('coin');
+            }
+            return prev.filter(c => !collected.has(c.id));
+        });
+
+        // Update projectiles
+        setProjectiles(prev => {
+            const active = prev.map(p => ({ ...p, velocity: { ...p.velocity, y: p.velocity.y + GRAVITY / 2 }, position: { x: p.position.x + p.velocity.x, y: p.position.y + p.velocity.y + GRAVITY / 2 } }));
+            const toRemove = new Set<number>(); const enemiesHit = new Map<number, number>();
+            for (const p of active) {
+                if (p.position.x > levelWidth || p.position.x < 0 || p.position.y > GAME_HEIGHT) toRemove.add(p.id);
+                for (const pf of platforms) { if (p.position.x < pf.position.x + pf.size.width && p.position.x + p.size.width > pf.position.x && p.position.y < pf.position.y + pf.size.height && p.size.height + p.position.y > pf.position.y) toRemove.add(p.id); }
+                for (const e of enemies) {
+                    if (e.type === 'koopa_troopa' && e.shellState === 'spinning') continue;
+                    if (p.position.x < e.position.x + e.size.width && p.position.x + p.size.width > e.position.x && p.position.y < e.position.y + e.size.height && p.size.height + p.position.y > e.position.y) {
+                        toRemove.add(p.id);
+                        if (e.type === 'bowser') {
+                            const now = Date.now();
+                            if ((!e.invulnerableUntil || now > e.invulnerableUntil) && (e.vulnerableUntil && now < e.vulnerableUntil)) {
+                                enemiesHit.set(e.id, (e.hp || 0) - 1);
+                            }
+                        } else { enemiesHit.set(e.id, 0); }
+                    }
+                }
+            }
+            if (enemiesHit.size > 0) setEnemies(es => es.map(e => { if (enemiesHit.has(e.id)) { playSoundEffect('stomp'); const newHp = enemiesHit.get(e.id); if (e.type === 'bowser') { if (newHp <= 0) { setGameState(GameState.WIN); return { ...e, hp: 0, stompedTime: Date.now() }; } return { ...e, hp: newHp, invulnerableUntil: Date.now() + 500 }; } else { return { ...e, stompedTime: Date.now() }; } } return e; }).filter(e => e.type !== 'bowser' || (e.hp > 0 || Date.now() - (e.stompedTime || 0) < 1000)));
+            return active.filter(p => !toRemove.has(p.id));
+        });
+
+        // Update enemy projectiles
+        setEnemyProjectiles(prev => { const active = prev.map(p => { let newVel = { ...p.velocity }; if (p.projectileType === 'hammer') { newVel.y += GRAVITY; } return { ...p, position: { x: p.position.x + newVel.x, y: p.position.y + newVel.y }, velocity: newVel }; }); const toRemove = new Set(); for (const p of active) { if (p.position.x < -100 || p.position.x > levelWidth + 100 || p.position.y < -100 || p.position.y > GAME_HEIGHT + 100) toRemove.add(p.id); if (p.position.x < player.position.x + player.size.width && p.position.x + p.size.width > player.position.x && p.position.y < player.position.y + player.size.height && p.position.y + p.size.height > player.position.y) { toRemove.add(p.id); setPlayer(pl => { if (pl.powerUpState === 'normal') { setLives(prevLives => { const newLives = prevLives - 1; if (newLives > 0) { setGameState(GameState.PLAYER_DIED); } else { setGameState(GameState.GAME_OVER); } return newLives; }); return pl; } return { ...pl, powerUpState: 'normal', size: { width: TILE_SIZE, height: TILE_SIZE } }; }); } } return active.filter(p => !toRemove.has(p.id)); });
+        
+        // Goal check
+        if (goal && player.position.x < goal.x + TILE_SIZE && player.position.x + player.size.width > goal.x && player.position.y < goal.y + TILE_SIZE && player.size.height + player.position.y > goal.y && gameState === GameState.PLAYING) { setGameState(GameState.LEVEL_TRANSITION); }
+
+        // Tutorial Logic
+        if (isTutorialActive) {
+            switch (tutorialStep) {
+                case 0: // Move
+                    if (Math.abs(player.position.x - initialPlayerXRef.current) > TILE_SIZE) {
+                        setTutorialStep(1);
+                    }
+                    break;
+                case 1: // Jump
+                    if (!player.onGround && player.velocity.y < -1) {
+                        setTutorialStep(2);
+                    }
+                    break;
+                case 2: // Stomp
+                    if (playerStompedThisFrame.current) {
+                        setTutorialStep(3);
+                    }
+                    break;
+                case 3: // Collect power-up
+                    if (playerCollectedPowerUpThisFrame.current) {
+                         if (playerCollectedPowerUpThisFrame.current === 'fire_flower') {
+                            setTutorialStep(4);
+                        } else {
+                            setTutorialStep(5); // Skip fireball step
+                        }
+                    }
+                    break;
+                case 4: // Fireball
+                    if (playerFiredThisFrame.current) {
+                        setTutorialStep(5);
+                    }
+                    break;
+                case 5: // End
+                    setTimeout(() => setIsTutorialActive(false), 2000); // Hide message after 2s
+                    setTutorialStep(6);
+                    break;
+            }
+        }
+
+        gameLoopRef.current = requestAnimationFrame(update);
+    }, [gameState, keysPressed, player, platforms, goal, enemies, levelWidth, camera, currentLevelIndex, isTutorialActive, tutorialStep, playSoundEffect]);
+
+    useEffect(() => {
+        if (gameState === GameState.PLAYING || gameState === GameState.BOSS_BATTLE) {
+            gameLoopRef.current = requestAnimationFrame(update);
+            setIsFading(false);
+        } else if (gameState === GameState.LEVEL_TRANSITION) {
+            if (gameLoopRef.current) cancelAnimationFrame(gameLoopRef.current); gameLoopRef.current = undefined;
+            setIsFading(true);
+            const timer = setTimeout(() => { goToNextLevel(); }, 1500);
+            return () => clearTimeout(timer);
+        } else if (gameState === GameState.PLAYER_DIED) {
+            if (gameLoopRef.current) cancelAnimationFrame(gameLoopRef.current); gameLoopRef.current = undefined;
+            setIsFading(true);
+            const timer = setTimeout(restartLevel, 1500);
+            return () => clearTimeout(timer);
+        } else {
+            if (gameLoopRef.current) cancelAnimationFrame(gameLoopRef.current); gameLoopRef.current = undefined;
+        }
+        return () => {
+             if (gameLoopRef.current) {
+                cancelAnimationFrame(gameLoopRef.current);
+            }
+        }
+    }, [gameState, update, goToNextLevel, restartLevel]);
+
+    const playerColor = player.powerUpState === 'fire' 
+        ? 'bg-orange-400' 
+        : (player.character === 'luigi' ? 'bg-green-500' : 'bg-red-500');
+    const bowser = enemies.find(e => e.type === 'bowser');
+    const now = Date.now();
+
+    const renderGame = () => {
+        const isPlayerIdle = player.onGround && Math.abs(player.velocity.x) < 0.1;
+
+        const playerStyle: React.CSSProperties = {
+            position: 'absolute',
+            left: player.position.x,
+            top: player.position.y,
+            width: player.size.width,
+            height: player.size.height,
+            transition: 'height 0.2s',
+        };
+
+        if (isPlayerIdle) {
+            const idleBob = Math.sin(now / 250) * 2; // ~2px bobbing animation
+            playerStyle.transform = `translateY(${idleBob}px)`;
+        }
+
+        return (
+            <div className="relative bg-[#5c94fc] overflow-hidden" style={{ width: GAME_WIDTH, height: GAME_HEIGHT }}>
+                {isTutorialActive && <TutorialDisplay text={tutorialMessages[tutorialStep]} />}
+                <ParallaxBackground cameraX={camera.x} />
+                <div className="absolute top-2 left-2 text-white text-lg z-20" style={{ textShadow: '2px 2px #000000' }}>
+                    <button onClick={saveGame} className="bg-yellow-500 hover:bg-yellow-600 text-black text-sm py-1 px-3 rounded-lg shadow-lg">Save</button>
+                    {saveMessage && <span className="ml-2 bg-black bg-opacity-50 p-1 rounded">{saveMessage}</span>}
+                </div>
+                 <div className="absolute top-2 left-1/2 -translate-x-1/2 text-white text-2xl z-20" style={{ textShadow: '2px 2px #000000' }}>{gameState !== GameState.BOSS_BATTLE && `Level: ${currentLevelIndex + 1}`}</div>
+                 <div className="absolute top-2 right-2 text-white text-2xl z-20" style={{ textShadow: '2px 2px #000000' }}>Coins: {score} <span className="ml-4">Lives: {lives}</span></div>
+                 {gameState === GameState.BOSS_BATTLE && bowser && <BossHPBar currentHp={bowser.hp || 0} maxHp={bowser.maxHp || BOWSER_HP} />}
+                 {(currentLevelIndex === 19) && bowser && <BossHPBar currentHp={bowser.hp || 0} maxHp={bowser.maxHp || BOWSER_HP} />}
+
+                
+                 <div style={{ position: 'relative', zIndex: 10, transform: `translateX(-${camera.x}px)`, transition: 'transform 0.1s linear' }}>
+                    {platforms.map(p => {
+                        const style: React.CSSProperties = {
+                            position: 'absolute',
+                            left: p.position.x,
+                            top: p.position.y,
+                            width: p.size.width,
+                            height: p.size.height,
+                            boxSizing: 'border-box',
+                            border: '2px solid #693400',
+                        };
+
+                        const wobbleDuration = 300;
+                        if (p.type === '2' && p.wobbleStartTime) {
+                            const elapsedTime = now - p.wobbleStartTime;
+                            if (elapsedTime < wobbleDuration) {
+                                const wobbleAmount = Math.sin((elapsedTime / wobbleDuration) * Math.PI * 4) * 3; // 2 full sine waves
+                                style.transform = `translateY(${wobbleAmount}px)`;
+                            }
+                        }
+                        return <div key={p.id} className={p.type === '1' ? 'bg-[#E57800]' : 'bg-[#D9A066]'} style={style} />;
+                    })}
+                    {coins.map(c => <div key={c.id} className="bg-yellow-400 rounded-full border-2 border-yellow-600 flex items-center justify-center text-yellow-700 font-bold" style={{ position: 'absolute', left: c.position.x, top: c.position.y, width: c.size.width, height: c.size.height }}>$</div>)}
+                    {powerUps.map(p => <div key={p.id} className={p.type === 'mushroom' ? 'bg-red-600' : 'bg-yellow-400'} style={{ position: 'absolute', left: p.position.x, top: p.position.y, width: p.size.width, height: p.size.height, borderRadius: p.type === 'mushroom' ? '50% 50% 0 0' : '50%' }}><div className="absolute bg-white" style={{ width: '25%', height: '25%', top: '25%', left: '37.5%', borderRadius: '50%' }} /></div>)}
+                    {goal && <div className="bg-gray-400" style={{ position: 'absolute', left: goal.x, top: goal.y, width: TILE_SIZE / 2, height: TILE_SIZE }}><div className="absolute bg-green-500" style={{ left: TILE_SIZE / 2, top: 0, width: TILE_SIZE / 2, height: TILE_SIZE / 2 }}></div></div>}
+                    <div className={playerColor} style={playerStyle}><div className="absolute bg-[#FAD98E]" style={{ width: '60%', height: '40%', top: '10%', left: '20%' }}></div><div className="absolute bg-black" style={{ width: '20%', height: '10%', top: '20%', left: '25%' }}></div><div className="absolute bg-black" style={{ width: '20%', height: '10%', top: '20%', left: '55%' }}></div><div className="absolute bg-[#744528]" style={{ width: '40%', height: '20%', top: '30%', left: '30%' }}></div></div>
+                    {enemies.map(enemy => {
+                        const isStomped = !!enemy.stompedTime; 
+                        const isInvulnerable = enemy.invulnerableUntil && now < enemy.invulnerableUntil;
+                        const isVulnerable = enemy.vulnerableUntil && now < enemy.vulnerableUntil;
+
+                        const baseStyle: React.CSSProperties = {
+                            position: 'absolute',
+                            left: enemy.position.x,
+                            top: enemy.position.y,
+                            width: enemy.size.width,
+                            height: enemy.size.height,
+                        };
+                        
+                        if (enemy.type === 'goomba' || enemy.type === 'para_goomba') {
+                            baseStyle.transition = 'transform 0.15s, opacity 0.2s 0.2s';
+                            baseStyle.transformOrigin = 'bottom';
+                            if (isStomped) {
+                                baseStyle.transform = 'scaleY(0.2)';
+                                baseStyle.opacity = 0;
+                            } else {
+                                baseStyle.transform = `scaleY(${enemy.animationFrame === 1 ? 0.95 : 1})`;
+                            }
+                            return <div key={enemy.id} className="bg-yellow-800" style={baseStyle}><div className="absolute bg-black border-2 border-white" style={{ width: '25%', height: '20%', top: '25%', left: '15%', transform: 'rotate(-20deg)', opacity: isStomped ? 0 : 1 }}></div><div className="absolute bg-black border-2 border-white" style={{ width: '25%', height: '20%', top: '25%', left: '60%', transform: 'rotate(20deg)', opacity: isStomped ? 0 : 1 }}></div></div>;
+                        }
+
+                        if (enemy.type === 'koopa_troopa') {
+                            baseStyle.height = enemy.shellState === 'walking' ? enemy.size.height : TILE_SIZE;
+                            baseStyle.top = enemy.shellState === 'walking' ? enemy.position.y : enemy.position.y + (enemy.size.height - TILE_SIZE);
+                            const shellStyle: React.CSSProperties = { animation: enemy.shellState === 'spinning' ? 'spin 0.2s linear infinite' : 'none' };
+                            return <div key={enemy.id} style={baseStyle}><div className="absolute bg-green-700 w-full rounded-t-lg" style={{height: TILE_SIZE, ...shellStyle}}>{enemy.shellState === 'walking' && <div className="absolute bg-yellow-200 w-full h-1/3 bottom-0"/>}</div></div>;
+                        }
+
+                        if (enemy.type === 'piranha_plant') {
+                            baseStyle.transform = `translateY(${enemy.isPopped ? '0%' : '100%'}) `;
+                            baseStyle.transition = 'transform 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275)';
+                             return <div key={enemy.id} className="bg-green-700" style={baseStyle}><div className="absolute bg-red-600 rounded-full" style={{ left: '10%', top: '-20%', width: '80%', height: '80%' }}><div className="absolute bg-white rounded-full" style={{ width: '20%', height: '20%', top: '20%', left: '40%' }}></div></div></div>;
+                        }
+                        if (enemy.type === 'spiny') {
+                             return <div key={enemy.id} className="bg-red-600 rounded-md" style={baseStyle}><div className="absolute bg-white" style={{ width: '20%', height: '30%', top: '-10%', left: '10%', transform: 'rotate(-45deg)'}}></div><div className="absolute bg-white" style={{ width: '20%', height: '30%', top: '-10%', left: '40%', transform: 'rotate(0deg)'}}></div><div className="absolute bg-white" style={{ width: '20%', height: '30%', top: '-10%', left: '70%', transform: 'rotate(45deg)'}}></div></div>;
+                        }
+                         if (enemy.type === 'lakitu') return <div key={enemy.id} className="absolute" style={{left: enemy.position.x, top: enemy.position.y, width: enemy.size.width, height: enemy.size.height }}><div className="bg-white rounded-full w-full h-full absolute"></div><div className="bg-green-400 rounded-full w-1/2 h-1/2 absolute top-0 left-1/4"></div></div>;
+                        if (enemy.type === 'hammer_bro') {
+                            const goombaHeight = isStomped ? TILE_SIZE * 0.4 : enemy.size.height;
+                            const goombaTop = isStomped ? enemy.position.y + TILE_SIZE * 0.6 : enemy.position.y;
+                            return <div key={enemy.id} className="bg-green-600 rounded-t-lg" style={{ position: 'absolute', left: enemy.position.x, top: goombaTop, width: enemy.size.width, height: goombaHeight }}><div className="absolute bg-yellow-300 w-full h-1/2 bottom-0"></div><div className="absolute bg-gray-400 w-full h-1/4 top-0 rounded-t-md"></div></div>;
+                        }
+                        if (enemy.type === 'bowser') {
+                            const bowserStyle: React.CSSProperties = {
+                                ...baseStyle,
+                                opacity: isInvulnerable ? 0.5 : 1,
+                                boxShadow: isVulnerable ? '0 0 25px 8px yellow' : 'none',
+                                transition: 'opacity 0.1s, box-shadow 0.1s, filter 0.2s, transform 0.2s',
+                            };
+                             if (enemy.action === 'tired') {
+                                bowserStyle.filter = 'saturate(0.5)';
+                                bowserStyle.transform = `scale(${1 - Math.abs(Math.sin(now / 150)) * 0.05})`;
+                            }
+                            return <div key={enemy.id} className="bg-green-800 border-4 border-yellow-600 rounded-lg" style={bowserStyle}><div className="absolute bg-yellow-200" style={{width: '90%', height: '30%', top: '50%', left: '5%'}}></div></div>;
+                        }
+                        return null;
+                    })}
+                    {projectiles.map(proj => <div key={proj.id} className="bg-orange-500 rounded-full border-2 border-red-700" style={{ position: 'absolute', left: proj.position.x, top: proj.position.y, width: proj.size.width, height: proj.size.height }} />)}
+                    {enemyProjectiles.map(proj => {
+                        if (proj.projectileType === 'hammer') return <div key={proj.id} className="bg-gray-600" style={{ position: 'absolute', left: proj.position.x, top: proj.position.y, width: proj.size.width, height: proj.size.height }}><div className="absolute bg-yellow-800 w-full h-1/4 top-1/2 -translate-y-1/2"></div><div className="absolute bg-yellow-800 w-1/4 h-full left-1/2 -translate-x-1/2"></div></div>;
+                        return <div key={proj.id} className="bg-red-800 rounded-full border-2 border-yellow-400" style={{ position: 'absolute', left: proj.position.x, top: proj.position.y, width: proj.size.width, height: proj.size.height }} />;
+                    })}
+                </div>
+                
+                <div className={`absolute inset-0 bg-black transition-opacity duration-500 z-40 ${isFading ? 'opacity-100' : 'opacity-0'} pointer-events-none`} />
+
+                <OnScreenControls onButtonPress={handleOnScreenControl} showActionButton={player.powerUpState === 'fire'} />
+                {gameState === GameState.GAME_OVER && <GameOverScreen onRestart={() => startGameAtLevel(currentLevelIndex, player.character)} />}
+                {gameState === GameState.PLAYER_DIED && <PlayerDiedScreen />}
+                {gameState === GameState.LEVEL_TRANSITION && <LevelTransitionScreen level={currentLevelIndex + 2 > LEVEL_DATA.length ? LEVEL_DATA.length : currentLevelIndex + 2} />}
+            </div>
+        );
+    }
+    
+    const renderContent = () => { 
+        switch (gameState) { 
+            case GameState.START_SCREEN: 
+                return <StartScreen onStart={startGameAtLevel} onStartBossBattle={startBossBattle} onContinue={continueGame} hasSaveData={hasSaveData} onDeleteSave={deleteSave} settings={settings} onSettingsChange={handleSettingsChange} />; 
+            case GameState.WIN: 
+                return <GameWinScreen onRestart={() => startGameAtLevel(0, 'mario')} />; 
+            default: 
+                return renderGame(); 
+        } 
+    }
+    
+    return <div className="min-h-screen bg-gray-800 flex justify-center items-center font-['Press_Start_2P']">{renderContent()}</div>;
+};
+
+export default App;
